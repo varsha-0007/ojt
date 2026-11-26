@@ -1,4 +1,5 @@
 import pytest
+import socket
 from fastapi import HTTPException
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
@@ -6,7 +7,7 @@ from starlette.requests import Request
 
 from app import auth
 from app.database import Base
-from app.main import login, logout
+from app.main import login, logout, validate_upstream_url
 from app.models import Company, RequestLog, User
 from app.schemas import LoginCredentials
 
@@ -58,6 +59,45 @@ def test_garbage_token_is_rejected():
     with pytest.raises(HTTPException) as exc_info:
         auth.decode_access_token("this-is-not-a-real-token")
     assert exc_info.value.status_code == 401
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://example.com",
+        "https://user:password@example.com",
+        "https://localhost",
+        "https://127.0.0.1",
+    ],
+)
+def test_upstream_url_rejects_insecure_or_private_hosts(url):
+    with pytest.raises(HTTPException) as exc_info:
+        validate_upstream_url(url)
+    assert exc_info.value.status_code == 400
+
+
+def test_upstream_url_rejects_private_dns_results(monkeypatch):
+    monkeypatch.setattr(
+        "app.main.socket.getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 443)),
+        ],
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        validate_upstream_url("https://upstream.example")
+    assert exc_info.value.status_code == 400
+
+
+def test_upstream_url_accepts_public_https_host(monkeypatch):
+    monkeypatch.setattr(
+        "app.main.socket.getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+        ],
+    )
+
+    validate_upstream_url("https://upstream.example")
 
 
 def test_dashboard_login_and_logout_are_logged_for_company():

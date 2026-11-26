@@ -1,6 +1,10 @@
+import asyncio
+import ipaddress
 import os
 import secrets
+import socket
 from typing import Optional
+from urllib.parse import urlsplit
 import httpx
 import redis
 from dotenv import load_dotenv
@@ -98,6 +102,55 @@ def find_policy_for_request(db: Session, path: str, method: str, company_id: Opt
     return exact_match or wildcard_match
 
 
+def validate_upstream_url(target_url: Optional[str]) -> None:
+    if not target_url or not target_url.strip():
+        return
+
+    try:
+        parsed = urlsplit(target_url.strip())
+        port = parsed.port
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid upstream URL") from exc
+
+    hostname = parsed.hostname
+    if (
+        parsed.scheme != "https"
+        or not hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+        or port == 0
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Upstream URL must use HTTPS and cannot include credentials, query strings, or fragments",
+        )
+
+    hostname = hostname.rstrip(".").lower()
+    if hostname == "localhost" or hostname.endswith((".localhost", ".local")):
+        raise HTTPException(status_code=400, detail="Private upstream hosts are not allowed")
+
+    try:
+        addresses = {ipaddress.ip_address(hostname)}
+    except ValueError:
+        try:
+            results = socket.getaddrinfo(
+                hostname,
+                port if port is not None else 443,
+                type=socket.SOCK_STREAM,
+            )
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail="Upstream hostname could not be resolved") from exc
+        addresses = {
+            ipaddress.ip_address(result[4][0].split("%", 1)[0])
+            for result in results
+        }
+
+    if not addresses or any(not address.is_global for address in addresses):
+        raise HTTPException(status_code=400, detail="Private upstream addresses are not allowed")
+
+
 SKIP_PATHS = (
     "/auth",
     "/policies",
@@ -192,13 +245,23 @@ async def rate_limit_middleware(request: Request, call_next):
 
 
 async def forward_request(request: Request, target_url: str) -> Response:
+    try:
+        await asyncio.to_thread(validate_upstream_url, target_url)
+    except HTTPException as exc:
+        return JSONResponse(status_code=502, content={"detail": exc.detail})
+
     url = target_url.rstrip("/") + request.url.path
     body = await request.body()
+    headers = {
+        key: value
+        for key, value in request.headers.items()
+        if key.lower() not in {"host", "x-company-key", "x-api-key", "proxy-authorization"}
+    }
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with httpx.AsyncClient(timeout=10, follow_redirects=False, trust_env=False) as client:
             upstream = await client.request(
                 request.method, url, content=body,
-                headers={k: v for k, v in request.headers.items() if k.lower() != "host"},
+                headers=headers,
             )
     except httpx.RequestError:
         return JSONResponse(status_code=502, content={"detail": "Upstream server did not respond"})
@@ -240,7 +303,7 @@ def on_startup():
             default_company = Company(
                 name="Demo Company",
                 target_url=None,
-                api_key="cmp_demo_key_1234567890",
+                api_key=f"cmp_{secrets.token_hex(16)}",
             )
             db.add(default_company)
             db.commit()
@@ -287,6 +350,7 @@ def signup(data: SignupRequest, db: Session = Depends(get_db)):
 
     # Create the Company for this SaaS tenant
     target_url = data.target_url.strip() if data.target_url else None
+    validate_upstream_url(target_url)
     company = Company(
         name=company_name,
         target_url=target_url,
@@ -399,6 +463,7 @@ def delete_user(user_id: int, current_user: User = Depends(auth.require_owner), 
 
 @app.post("/policies", response_model=PolicyOut)
 def create_policy(policy: PolicyCreate, current_user: User = Depends(auth.require_owner), db: Session = Depends(get_db)):
+    validate_upstream_url(policy.forward_url)
     if policy.endpoint.rstrip("/") == "/demo/login" and policy.method != "POST":
         raise HTTPException(status_code=400, detail="The /demo/login endpoint only supports POST")
 
@@ -439,6 +504,7 @@ def update_policy(
     current_user: User = Depends(auth.require_owner),
     db: Session = Depends(get_db),
 ):
+    validate_upstream_url(policy_data.forward_url)
     row = db.query(Policy).filter(Policy.id == policy_id, Policy.company_id == current_user.company_id).first()
     if not row:
         raise HTTPException(status_code=404, detail="Policy not found")
