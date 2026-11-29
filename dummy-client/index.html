@@ -253,7 +253,11 @@
   }
 
   // Launch every request in the burst concurrently without adding delays.
-  function sendTrueBurst() {
+  async function sendTrueBurst() {
+    const burstButton = document.getElementById("btnBurst");
+    if (burstButton.disabled) return;
+    burstButton.disabled = true;
+
     const count = parseInt(document.getElementById("burstCount").value, 10) || 10;
     const endpoint = document.getElementById("endpointInput").value.trim() || "/demo/books";
     const method = document.getElementById("method").value;
@@ -268,9 +272,14 @@
     );
     log(`>>> Firing ${count} simultaneous requests concurrently at ${endpoint} ...`, "info", timestamp, group);
 
-    requests.forEach((request) => {
-      void request.then((result) => log(result.message, result.className, timestamp, group));
-    });
+    try {
+      await Promise.all(requests.map(async (request) => {
+        const result = await request;
+        log(result.message, result.className, timestamp, group);
+      }));
+    } finally {
+      burstButton.disabled = false;
+    }
   }
 
   function clearLog() {

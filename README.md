@@ -214,13 +214,26 @@ docker-compose up --build
 
 ---
 
-## 🧪 Running Tests
+## 🧪 Testing Before Commit
 
-Run the backend test suite:
+Run the backend tests and build the frontend before committing:
+
 ```bash
 cd backend
-pytest
+python -m pytest
+cd ../frontend
+npm run build
 ```
+
+The backend suite includes unit tests for authentication and the token bucket. The
+live-server load test is skipped by default; it requires a running backend and is
+not part of the normal test run.
+
+For a manual end-to-end check, start the backend and frontend using the setup
+steps above, then sign up, create a policy for `/demo/books` (for example, capacity
+5 with no refill), and send a burst of 10 requests from `dummy-client/index.html`.
+With the correct company API key, expect 5 allowed responses and 5 rate-limit
+responses (429). Confirm the results appear in the dashboard metrics as well.
 
 ---
 
