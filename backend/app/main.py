@@ -29,7 +29,12 @@ from app import bucket, metrics, auth
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 
 app = FastAPI(title="API Rate Limit Control Plane")
-redis_conn = redis.Redis.from_url(REDIS_URL, decode_responses=True)
+redis_conn = redis.Redis.from_url(
+    REDIS_URL,
+    decode_responses=True,
+    socket_connect_timeout=1,
+    socket_timeout=1,
+)
 
 
 def hash_ip(ip: str) -> str:
@@ -205,9 +210,14 @@ async def rate_limit_middleware(request: Request, call_next):
 
         request.state.rate_limit_policy = policy
         client_hash = hash_ip(get_client_ip(request))
-        allowed = bucket.is_allowed(
-            redis_conn, policy.id, client_hash,
-            policy.capacity, policy.refill_tokens, policy.refill_seconds,
+        allowed = await asyncio.to_thread(
+            bucket.is_allowed,
+            redis_conn,
+            policy.id,
+            client_hash,
+            policy.capacity,
+            policy.refill_tokens,
+            policy.refill_seconds,
             company_id=company_id,
         )
 

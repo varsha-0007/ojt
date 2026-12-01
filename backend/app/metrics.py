@@ -5,6 +5,12 @@ from sqlalchemy.orm import Session
 from app.models import RequestLog
 
 
+def _utc_timestamp(value: datetime) -> float:
+    if value.tzinfo is None or value.utcoffset() is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.timestamp()
+
+
 def get_summary(db: Session, minutes: int = 60, company_id: Optional[int] = None):
     since = datetime.now(timezone.utc) - timedelta(minutes=minutes)
     query = db.query(RequestLog.status, func.count()).filter(RequestLog.created_at >= since)
@@ -71,7 +77,7 @@ def get_timeline(
     ]
 
     for created_at, status, method, endpoint_name in rows:
-        row_time = created_at.timestamp()
+        row_time = _utc_timestamp(created_at)
         index = int((row_time - window_start) / bucket_seconds)
         if 0 <= index < len(buckets):
             bucket = buckets[index]

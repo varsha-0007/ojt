@@ -5,7 +5,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from starlette.requests import Request
 
-from app import auth
+from app import auth, metrics
 from app.database import Base
 from app.main import login, logout, validate_upstream_url
 from app.models import Company, RequestLog, User
@@ -135,3 +135,30 @@ def test_dashboard_login_and_logout_are_logged_for_company():
             ("/auth/login", "allowed"),
             ("/auth/logout", "allowed"),
         ]
+
+
+def test_timeline_includes_recent_sqlite_request():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(bind=engine)
+
+    with Session(engine) as db:
+        db.add(
+            RequestLog(
+                endpoint="/demo/login",
+                method="POST",
+                client_hash="test-client",
+                status="allowed",
+                source="proxy",
+            )
+        )
+        db.commit()
+
+        timeline = metrics.get_timeline(
+            db,
+            minutes=5,
+            bucket_seconds=60,
+            endpoint="/demo/login",
+        )
+
+    assert sum(bucket["total"] for bucket in timeline) == 1
+    assert sum(bucket["allowed"] for bucket in timeline) == 1

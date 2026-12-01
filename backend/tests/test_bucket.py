@@ -1,10 +1,17 @@
 import time
+import asyncio
+import time
 import threading
 import pytest
 import fakeredis
+import httpx
 from redis.exceptions import ConnectionError as RedisConnectionError
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 
-from app import bucket
+from app import bucket, main
+from app.database import Base
+from app.models import Company, Policy
 
 
 @pytest.fixture()
@@ -101,3 +108,64 @@ def test_redis_failure_uses_rate_limited_memory_fallback():
     ]
 
     assert results == [True] * 5 + [False] * 5
+
+
+@pytest.mark.asyncio
+async def test_concurrent_requests_use_memory_fallback_when_redis_is_unavailable(
+    monkeypatch, tmp_path
+):
+    database_path = str(tmp_path / "fallback.db").replace("\\", "/")
+    engine = create_engine(f"sqlite:///{database_path}")
+    Base.metadata.create_all(bind=engine)
+    test_session_local = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+    with test_session_local() as db:
+        company = Company(name="Fallback Test Company", api_key="fallback-test-key")
+        db.add(company)
+        db.flush()
+        db.add(
+            Policy(
+                company_id=company.id,
+                name="Fallback Test Policy",
+                endpoint="/demo/login",
+                method="POST",
+                capacity=5,
+                refill_tokens=0,
+                refill_seconds=60,
+                enabled=True,
+            )
+        )
+        db.commit()
+
+    class SlowUnavailableRedis:
+        def eval(self, *args):
+            time.sleep(0.25)
+            raise RedisConnectionError("Redis unavailable")
+
+    monkeypatch.setattr(main, "SessionLocal", test_session_local)
+    monkeypatch.setattr(main, "redis_conn", SlowUnavailableRedis())
+    monkeypatch.setattr(bucket, "_memory_buckets", {})
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=main.app),
+        base_url="http://testserver",
+    ) as client:
+        started = time.monotonic()
+        responses = await asyncio.wait_for(
+            asyncio.gather(
+                *[
+                    client.post(
+                        "/demo/login",
+                        headers={"X-Company-Key": "fallback-test-key"},
+                        json={"username": "demo", "password": "demo123"},
+                    )
+                    for _ in range(10)
+                ]
+            ),
+            timeout=5,
+        )
+        elapsed = time.monotonic() - started
+
+    assert sum(response.status_code == 200 for response in responses) == 5
+    assert sum(response.status_code == 429 for response in responses) == 5
+    assert elapsed < 2
