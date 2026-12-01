@@ -27,3 +27,15 @@ services:
           property: connectionString
       - key: JWT_SECRET
         generateValue: true
+
+  - type: web
+    name: rate-limiter-dashboard
+    runtime: static
+    buildCommand: cd frontend && npm install && npm run build
+    staticPublishPath: ./frontend/dist
+    envVars:
+      - key: VITE_BACKEND_URL
+        fromService:
+          type: web
+          name: rate-limiter-backend
+          envVarKey: RENDER_EXTERNAL_URL
